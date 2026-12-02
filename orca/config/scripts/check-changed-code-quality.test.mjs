@@ -1,14 +1,18 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   OXLINT_SCANS,
+  collectAddedLineRanges,
   diagnosticTouchesAddedLines,
   isAntiSlopDirectiveUnusedWarning,
   isMovedCode,
   isRootCodeQualityPath,
   overlapsAddedLines,
-  parseAddedLineRanges
+  parseAddedLineRanges,
+  resolveGitPrefix,
+  toGitTreePath
 } from './check-changed-code-quality.mjs'
 
 describe('changed-code quality line matching', () => {
@@ -70,6 +74,48 @@ describe('changed-code quality line matching', () => {
   it('leaves Cloud source to the independent Cloud quality checks', () => {
     expect(isRootCodeQualityPath('cloud/apps/relay/src/index.ts')).toBe(false)
     expect(isRootCodeQualityPath('src/main/index.ts')).toBe(true)
+  })
+
+  it('maps package-relative paths onto the git tree when the package is nested', () => {
+    expect(toGitTreePath('src/main/index.ts', 'orca/')).toBe('orca/src/main/index.ts')
+    expect(toGitTreePath('src/main/index.ts', '')).toBe('src/main/index.ts')
+  })
+})
+
+describe('nested package path alignment', () => {
+  const run = (cwd, args) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+
+  it('collects added ranges when the package root is a subdirectory of the git root', () => {
+    const gitRoot = mkdtempSync(path.join(path.resolve(import.meta.dirname, '..', '..'), 'config', 'nested-cq-'))
+    const packageRoot = path.join(gitRoot, 'pkg')
+    try {
+      mkdirSync(path.join(packageRoot, 'src'), { recursive: true })
+      writeFileSync(path.join(packageRoot, 'src', 'ok.ts'), 'export const value = 1\n')
+      run(gitRoot, ['init', '-q'])
+      run(gitRoot, ['config', 'user.email', 'test@example.com'])
+      run(gitRoot, ['config', 'user.name', 'test'])
+      run(gitRoot, ['add', 'pkg/src/ok.ts'])
+      run(gitRoot, ['commit', '-qm', 'base'])
+      const base = run(gitRoot, ['rev-parse', 'HEAD']).trim()
+
+      writeFileSync(
+        path.join(packageRoot, 'src', 'ok.ts'),
+        'export const value = 1\nexport const added = 2\n'
+      )
+      writeFileSync(path.join(packageRoot, 'src', 'fresh.ts'), 'export const fresh = true\n')
+
+      expect(resolveGitPrefix(packageRoot)).toBe('pkg/')
+
+      const { rangesByFile, unresolvedSourceFiles } = collectAddedLineRanges(packageRoot, base)
+
+      expect(unresolvedSourceFiles).toEqual([])
+      expect([...rangesByFile.keys()].sort()).toEqual(['src/fresh.ts', 'src/ok.ts'])
+      expect(rangesByFile.get('src/ok.ts')).toEqual([{ start: 2, end: 2 }])
+      expect(rangesByFile.get('src/fresh.ts')?.[0]?.start).toBe(1)
+    } finally {
+      rmSync(gitRoot, { recursive: true, force: true })
+    }
   })
 })
 

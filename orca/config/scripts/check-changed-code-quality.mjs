@@ -110,6 +110,17 @@ function splitNullDelimited(output) {
   return output.split('\0').filter(Boolean)
 }
 
+// Why: git diff --name-only is repository-root relative, but this gate joins paths onto the
+// package root (cwd, often orca/). --relative makes listings package-relative; git show still
+// needs the tree path under the repository root (show-prefix + package path).
+export function resolveGitPrefix(root) {
+  return runGit(root, ['rev-parse', '--show-prefix']).trim()
+}
+
+export function toGitTreePath(packageRelativePath, gitPrefix = '') {
+  return `${gitPrefix}${packageRelativePath}`
+}
+
 export function isRootCodeQualityPath(file) {
   return !ROOT_CODE_QUALITY_IGNORED_PREFIXES.some((prefix) => file.startsWith(prefix))
 }
@@ -144,23 +155,43 @@ export function collectAddedLineRanges(root, requestedBase) {
   const comparisonBase =
     resolvePullRequestDiffBase(root, null) ??
     runGit(root, ['merge-base', resolveBase(root, requestedBase), 'HEAD']).trim()
+  // --relative: pathspecs and name-only output are relative to cwd (the package root). Without it,
+  // a nested layout (git root = parent of orca/) yields orca/src/... which joins to orca/orca/...
+  // and every candidate is dropped — the gate then prints "no changed" and exits 0.
   const changedFiles = splitNullDelimited(
-    runGit(root, ['diff', '--name-only', '-z', '--diff-filter=ACMRTUB', comparisonBase, '--'])
+    runGit(root, [
+      'diff',
+      '--name-only',
+      '-z',
+      '--relative',
+      '--diff-filter=ACMRTUB',
+      comparisonBase,
+      '--'
+    ])
   )
   const untrackedFiles = splitNullDelimited(
     runGit(root, ['ls-files', '--others', '--exclude-standard', '-z'])
   )
   const rangesByFile = new Map()
+  const unresolvedSourceFiles = []
 
   for (const file of changedFiles) {
-    if (
-      !isRootCodeQualityPath(file) ||
-      !SOURCE_FILE_PATTERN.test(file) ||
-      !existsSync(path.join(root, file))
-    ) {
+    if (!isRootCodeQualityPath(file) || !SOURCE_FILE_PATTERN.test(file)) {
       continue
     }
-    const diff = runGit(root, ['diff', '--unified=0', '--no-color', comparisonBase, '--', file])
+    if (!existsSync(path.join(root, file))) {
+      unresolvedSourceFiles.push(file)
+      continue
+    }
+    const diff = runGit(root, [
+      'diff',
+      '--unified=0',
+      '--no-color',
+      '--relative',
+      comparisonBase,
+      '--',
+      file
+    ])
     const ranges = parseAddedLineRanges(diff)
     if (ranges.length > 0) {
       rangesByFile.set(file, ranges)
@@ -169,17 +200,17 @@ export function collectAddedLineRanges(root, requestedBase) {
 
   for (const file of untrackedFiles) {
     const absolutePath = path.join(root, file)
-    if (
-      !isRootCodeQualityPath(file) ||
-      !SOURCE_FILE_PATTERN.test(file) ||
-      !existsSync(absolutePath)
-    ) {
+    if (!isRootCodeQualityPath(file) || !SOURCE_FILE_PATTERN.test(file)) {
+      continue
+    }
+    if (!existsSync(absolutePath)) {
+      unresolvedSourceFiles.push(file)
       continue
     }
     const lineCount = readFileSync(absolutePath, 'utf8').split(/\r?\n/).length
     rangesByFile.set(file, [{ start: 1, end: lineCount }])
   }
-  return { comparisonBase, rangesByFile }
+  return { comparisonBase, rangesByFile, unresolvedSourceFiles }
 }
 
 function parseOxlintOutput(stdout, label) {
@@ -224,14 +255,16 @@ export function collectBaseLineBlocks(root, comparisonBase, files = null) {
   // Why: in a split, the moved code's base text lives in the ORIGINAL file, which is
   // often deleted or renamed away. Deleted paths never reach the changed-file list
   // (it filters to ACMRTUB), so read every path the diff touches, deletions included.
+  const gitPrefix = resolveGitPrefix(root)
   const paths =
     files ??
-    splitNullDelimited(runGit(root, ['diff', '--name-only', '-z', comparisonBase, '--'])).filter(
-      (file) => SOURCE_FILE_PATTERN.test(file)
-    )
+    splitNullDelimited(
+      runGit(root, ['diff', '--name-only', '-z', '--relative', comparisonBase, '--'])
+    ).filter((file) => SOURCE_FILE_PATTERN.test(file))
   const blocks = []
   for (const file of paths) {
-    const result = spawnSync('git', ['show', `${comparisonBase}:${file}`], {
+    // git show <rev>:<path> paths are always repository-tree relative, not cwd-relative.
+    const result = spawnSync('git', ['show', `${comparisonBase}:${toGitTreePath(file, gitPrefix)}`], {
       cwd: root,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024
@@ -419,8 +452,25 @@ export function main(
   root = process.cwd(),
   requestedBase = process.argv.slice(2).find((argument) => argument !== '--')
 ) {
-  const { comparisonBase, rangesByFile } = collectAddedLineRanges(root, requestedBase)
+  const { comparisonBase, rangesByFile, unresolvedSourceFiles } = collectAddedLineRanges(
+    root,
+    requestedBase
+  )
   const files = [...rangesByFile.keys()]
+  // Guard: matching source paths from git that do not resolve under the package root means the
+  // cwd/git-root alignment is wrong. Do not treat that as "no changes" (exit 0).
+  if (files.length === 0 && unresolvedSourceFiles.length > 0) {
+    const gitRoot = runGit(root, ['rev-parse', '--show-toplevel']).trim()
+    console.error(
+      'Changed-code quality gate: changed JavaScript/TypeScript paths from git could not be resolved under the package root.'
+    )
+    console.error(`git root: ${gitRoot}`)
+    console.error(`package root (cwd): ${root}`)
+    for (const file of unresolvedSourceFiles) {
+      console.error(`  unresolved: ${file}`)
+    }
+    return 2
+  }
   if (files.length === 0) {
     console.log(
       `Changed-code quality gate: no changed JavaScript or TypeScript since ${comparisonBase.slice(0, 12)}.`
